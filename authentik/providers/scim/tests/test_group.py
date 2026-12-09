@@ -431,3 +431,81 @@ class SCIMGroupTests(TestCase):
 
         delete_reqs = [r for r in mock.request_history if r.method == "DELETE"]
         self.assertEqual(len(delete_reqs), 0)
+
+    def _skip_groups_by_mapping(self, prefix: str):
+        """Add a property mapping which skips all groups whose name starts with `prefix`"""
+        self.provider.property_mappings_group.add(
+            SCIMMapping.objects.create(
+                name=generate_id(),
+                expression="\n".join(
+                    [f'if group.name.startswith("{prefix}"):', "    raise SkipObject", "return {}"]
+                ),
+            )
+        )
+
+    @Mocker()
+    def test_sync_skip_object_deletes_synced_group(self, mock: Mocker):
+        """Groups which were synced before and are now skipped by a mapping are deleted"""
+        scim_id = generate_id()
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        mock.post("https://localhost/Groups", json={"id": scim_id})
+        mock.delete(f"https://localhost/Groups/{scim_id}", status_code=204)
+        group = Group.objects.create(name=f"skip-{generate_id()}")
+        self.assertTrue(
+            SCIMProviderGroup.objects.filter(provider=self.provider, group=group).exists()
+        )
+
+        self._skip_groups_by_mapping("skip-")
+        scim_sync.send(self.provider.pk).get_result()
+
+        delete_reqs = [r for r in mock.request_history if r.method == "DELETE"]
+        self.assertEqual(len(delete_reqs), 1)
+        self.assertEqual(delete_reqs[0].url, f"https://localhost/Groups/{scim_id}")
+        self.assertFalse(
+            SCIMProviderGroup.objects.filter(provider=self.provider, group=group).exists()
+        )
+
+    @Mocker()
+    def test_sync_skip_object_deletes_synced_group_not_found(self, mock: Mocker):
+        """A skipped group which is already gone remotely only loses its connection"""
+        scim_id = generate_id()
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        mock.post("https://localhost/Groups", json={"id": scim_id})
+        mock.delete(f"https://localhost/Groups/{scim_id}", status_code=404)
+        group = Group.objects.create(name=f"skip-{generate_id()}")
+
+        self._skip_groups_by_mapping("skip-")
+        scim_sync.send(self.provider.pk).get_result()
+
+        self.assertFalse(
+            SCIMProviderGroup.objects.filter(provider=self.provider, group=group).exists()
+        )
+
+    @Mocker()
+    def test_sync_skip_object_dry_run(self, mock: Mocker):
+        """In dry-run mode skipped groups are neither deleted nor lose their connection"""
+        scim_id = generate_id()
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        mock.post("https://localhost/Groups", json={"id": scim_id})
+        group = Group.objects.create(name=f"skip-{generate_id()}")
+        self.provider.dry_run = True
+        self.provider.save()
+
+        self._skip_groups_by_mapping("skip-")
+        scim_sync.send(self.provider.pk).get_result()
+
+        self.assertFalse([r for r in mock.request_history if r.method == "DELETE"])
+        self.assertTrue(
+            SCIMProviderGroup.objects.filter(provider=self.provider, group=group).exists()
+        )
+
+    @Mocker()
+    def test_sync_skip_object_never_synced(self, mock: Mocker):
+        """Skipped groups without a connection don't cause any remote requests"""
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        self._skip_groups_by_mapping("skip-")
+        Group.objects.create(name=f"skip-{generate_id()}")
+
+        scim_sync.send(self.provider.pk).get_result()
+
+        self.assertFalse([r for r in mock.request_history if r.method != "GET"])

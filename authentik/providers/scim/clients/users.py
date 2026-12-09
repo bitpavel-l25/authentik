@@ -131,6 +131,9 @@ class SCIMUserClient(SCIMClient[User, SCIMProviderUser, SCIMUserSchema]):
         ak_user = users.filter(user_query).first()
         if not ak_user:
             return
+        if self._skipped_by_mappings(ak_user):
+            self.logger.debug("skipping discovered user due to SkipObject", user=ak_user)
+            return
         SCIMProviderUser.objects.create(
             provider=self.provider,
             user=ak_user,

@@ -204,3 +204,72 @@ class SCIMDiscoveryTests(TestCase):
                 ("DELETE", "/Groups/stale-group"),
             ],
         )
+
+    @Mocker()
+    def test_discover_skip_object(self, mock: Mocker):
+        """Objects skipped by property mappings via `SkipObject` must not be adopted."""
+        kept_user = User.objects.create(username="keep-user")
+        skipped_user = User.objects.create(username="skip-user")
+        kept_group = Group.objects.create(name="keep-group")
+        skipped_group = Group.objects.create(name="skip-group")
+        PolicyBinding.objects.create(target=self.app, user=kept_user, order=0)
+        PolicyBinding.objects.create(target=self.app, user=skipped_user, order=1)
+        self.provider.property_mappings.add(
+            SCIMMapping.objects.create(
+                name=generate_id(),
+                expression=(
+                    'if request.user.username.startswith("skip"):\n'
+                    "    raise SkipObject\n"
+                    "return {}"
+                ),
+            )
+        )
+        self.provider.property_mappings_group.add(
+            SCIMMapping.objects.create(
+                name=generate_id(),
+                expression='if group.name.startswith("skip"):\n    raise SkipObject\nreturn {}',
+            )
+        )
+        self.app.backchannel_providers.add(self.provider)
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        self.mock_resources(
+            mock,
+            "Users",
+            [
+                {"schemas": [SCIM_USER_SCHEMA], "id": user.username, "userName": user.username}
+                for user in (kept_user, skipped_user)
+            ],
+        )
+        self.mock_resources(
+            mock,
+            "Groups",
+            [
+                {
+                    "schemas": [SCIM_GROUP_SCHEMA],
+                    "id": group.name,
+                    "displayName": group.name,
+                    "members": [],
+                }
+                for group in (kept_group, skipped_group)
+            ],
+        )
+
+        self.provider.client_for_model(User).discover()
+        self.provider.client_for_model(Group).discover()
+
+        self.assertEqual(
+            list(
+                SCIMProviderUser.objects.filter(provider=self.provider).values_list(
+                    "user_id", "scim_id"
+                )
+            ),
+            [(kept_user.pk, "keep-user")],
+        )
+        self.assertEqual(
+            list(
+                SCIMProviderGroup.objects.filter(provider=self.provider).values_list(
+                    "group_id", "scim_id"
+                )
+            ),
+            [(kept_group.pk, "keep-group")],
+        )

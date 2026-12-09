@@ -9,6 +9,7 @@ from msgspec.json import Encoder as JSONEncoder
 from pydantic import ValidationError
 from requests import JSONDecodeError, RequestException, Session
 
+from authentik.core.expression.exceptions import SkipObjectException
 from authentik.lib.sync.outgoing import (
     HTTP_CONFLICT,
     HTTP_NO_CONTENT,
@@ -20,6 +21,7 @@ from authentik.lib.sync.outgoing.exceptions import (
     DryRunRejected,
     NotFoundSyncException,
     ObjectExistsSyncException,
+    StopSync,
     TransientSyncException,
 )
 from authentik.lib.utils.http import get_http_session
@@ -120,6 +122,49 @@ class SCIMClient[TModel: "Model", TConnection: "Model", TSchema: "BaseModel"](
             if str(remote_value).lower() == value.lower():
                 return resource
         return None
+
+    def write_locked(self, obj: TModel):
+        """Write object to destination. When property mappings skip an object which was
+        already synced (e.g. after the mapping was changed), delete it from the remote system."""
+        skipped: SkipObjectException | None = None
+        with self.object_lock(obj):
+            try:
+                return self.write(obj)
+            except SkipObjectException as exc:
+                self._delete_skipped(obj)
+                skipped = exc
+        # Raised outside of the lock: within a transaction the lock creates a savepoint, which
+        # an exception rolls back, together with the deleted connection
+        raise skipped
+
+    def _delete_skipped(self, obj: TModel):
+        """Delete a previously synced object which is now skipped by property mappings"""
+        connection = self.connection_type.objects.filter(
+            provider=self.provider, **{self.connection_type_query: obj}
+        ).first()
+        if not connection:
+            return
+        if self.provider.dry_run:
+            # `delete` removes the connection before sending the request, keep it in dry-run mode
+            raise DryRunRejected(connection.scim_id, "DELETE", body=None)
+        self.logger.info("deleting object skipped by property mappings", obj=obj)
+        try:
+            self.delete(connection.scim_id)
+        except NotFoundSyncException:
+            # Already gone in the remote system, the connection is removed by `delete`
+            pass
+
+    def _skipped_by_mappings(self, obj: TModel) -> bool:
+        """Check if the property mappings skip `obj` by raising `SkipObject`.
+        Such objects are neither adopted by discovery nor managed by the sync."""
+        try:
+            self.to_schema(obj, None)
+        except SkipObjectException:
+            return True
+        except StopSync as exc:
+            # Mapping errors are reported by the sync itself, don't skip the object here
+            self.logger.warning("failed to evaluate property mappings", obj=obj, exc=exc)
+        return False
 
     def get_service_provider_config(self):
         """Get Service provider config"""

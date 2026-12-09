@@ -241,6 +241,11 @@ class SCIMGroupClient(SCIMClient[Group, SCIMProviderGroup, SCIMGroupSchema]):
                 "could not sync group membership, group does not exist", group=group
             )
             return
+        if self._skipped_by_mappings(group):
+            # Group is no longer in scope of the property mappings, don't touch its members
+            # and remove it from the remote system instead
+            self._delete_skipped(group)
+            return
         if self._config.patch.supported:
             if action == Direction.add:
                 return self._patch_add_users(scim_group, users_set)
@@ -393,6 +398,9 @@ class SCIMGroupClient(SCIMClient[Group, SCIMProviderGroup, SCIMGroupSchema]):
         # Only adopt groups that this provider is configured to manage.
         ak_group = groups.filter(name=scim_group.displayName).first()
         if not ak_group:
+            return
+        if self._skipped_by_mappings(ak_group):
+            self.logger.debug("skipping discovered group due to SkipObject", group=ak_group)
             return
         SCIMProviderGroup.objects.create(
             provider=self.provider,
