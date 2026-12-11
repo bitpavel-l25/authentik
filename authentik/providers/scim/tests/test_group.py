@@ -11,6 +11,7 @@ from authentik.blueprints.tests import apply_blueprint
 from authentik.core.models import Application, Group, User
 from authentik.events.models import Event, EventAction
 from authentik.lib.generators import generate_id
+from authentik.lib.sync.outgoing.signals import sync_outgoing_inhibit_dispatch
 from authentik.providers.scim.clients.groups import SCIMGroupClient
 from authentik.providers.scim.models import SCIMMapping, SCIMProvider, SCIMProviderGroup
 from authentik.providers.scim.tasks import scim_sync
@@ -431,3 +432,19 @@ class SCIMGroupTests(TestCase):
 
         delete_reqs = [r for r in mock.request_history if r.method == "DELETE"]
         self.assertEqual(len(delete_reqs), 0)
+
+    @Mocker()
+    def test_group_delete_inhibited_dispatch(self, mock: Mocker):
+        """Deleting a group is synced even when dispatching is inhibited (deferred source sync)"""
+        scim_id = generate_id()
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        mock.delete(f"https://localhost/Groups/{scim_id}", status_code=204)
+        with sync_outgoing_inhibit_dispatch():
+            group = Group.objects.create(name=generate_id())
+            SCIMProviderGroup.objects.create(provider=self.provider, group=group, scim_id=scim_id)
+            self.assertEqual(mock.call_count, 0)
+            group.delete()
+
+        delete_reqs = [r for r in mock.request_history if r.method == "DELETE"]
+        self.assertEqual(len(delete_reqs), 1)
+        self.assertEqual(delete_reqs[0].url, f"https://localhost/Groups/{scim_id}")

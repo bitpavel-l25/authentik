@@ -997,3 +997,23 @@ class SCIMUserTests(TestCase):
         self.assertEqual(len(puts), 2)
         self.assertFalse(loads(puts[0].body)["active"])
         self.assertTrue(loads(puts[1].body)["active"])
+
+    @Mocker()
+    def test_user_delete_inhibited_dispatch(self, mock: Mocker):
+        """Deleting a user is synced even when dispatching is inhibited (deferred source sync),
+        as the connection is deleted with the user and a later full sync can't find it anymore"""
+        scim_id = generate_id()
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        mock.delete(f"https://localhost/Users/{scim_id}", status_code=204)
+        with sync_outgoing_inhibit_dispatch():
+            user = User.objects.create(username=generate_id())
+            SCIMProviderUser.objects.create(provider=self.provider, user=user, scim_id=scim_id)
+            # Updates are still inhibited
+            user.name = generate_id()
+            user.save()
+            self.assertEqual(mock.call_count, 0)
+            user.delete()
+
+        delete_reqs = [r for r in mock.request_history if r.method == "DELETE"]
+        self.assertEqual(len(delete_reqs), 1)
+        self.assertEqual(delete_reqs[0].url, f"https://localhost/Users/{scim_id}")

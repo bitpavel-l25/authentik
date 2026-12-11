@@ -62,8 +62,9 @@ def register_signals(
 
     def model_pre_delete(sender: type[Model], instance: User | Group, **_):
         """Pre-delete handler"""
-        if _CTX_INHIBIT_DISPATCH.get():
-            return
+        # Deletions are dispatched even when dispatching is inhibited (e.g. by sources with
+        # deferred outgoing sync): connections are deleted together with the object, so a
+        # deferred full sync can't find the remote object anymore and it would be left behind.
         mappings = provider_type.get_object_mappings(instance)
         if not mappings:
             return

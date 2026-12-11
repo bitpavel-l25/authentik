@@ -8,9 +8,11 @@ from django.db.models import Q
 from django.test import TestCase
 from ldap3.core.exceptions import LDAPInvalidFilterError
 from ldap3.utils.conv import escape_filter_chars
+from requests_mock import Mocker
 
 from authentik.blueprints.tests import apply_blueprint
 from authentik.core.models import (
+    Application,
     Group,
     Session,
     SourceGroupMatchingModes,
@@ -20,8 +22,10 @@ from authentik.core.models import (
 from authentik.core.tests.utils import create_test_admin_user, create_test_session
 from authentik.events.models import Event, EventAction
 from authentik.lib.generators import generate_id, generate_key
+from authentik.lib.sync.incoming.models import SyncOutgoingTriggerMode
 from authentik.lib.sync.outgoing.exceptions import StopSync
 from authentik.lib.utils.reflection import class_to_path
+from authentik.providers.scim.models import SCIMProvider, SCIMProviderUser
 from authentik.sources.ldap.models import (
     GroupLDAPSourceConnection,
     LDAPSource,
@@ -765,6 +769,42 @@ class LDAPSyncTests(TestCase):
         with patch("authentik.sources.ldap.models.LDAPSource.connection", connection):
             ldap_sync.send(self.source.pk)
         self.assertFalse(User.objects.filter(username="not-in-the-source").exists())
+
+    @Mocker()
+    def test_user_deletion_deferred_outgoing_sync(self, mock: Mocker):
+        """Users deleted by a sync with a deferred outgoing sync trigger mode are deleted in
+        outgoing providers too, as the deferred full sync can't find them anymore"""
+        provider = SCIMProvider.objects.create(
+            name=generate_id(), url="https://localhost", token=generate_id()
+        )
+        Application.objects.create(
+            name=generate_id(), slug=generate_id()
+        ).backchannel_providers.add(provider)
+        scim_id = generate_id()
+        mock.get("https://localhost/ServiceProviderConfig", json={})
+        mock.delete(f"https://localhost/Users/{scim_id}", status_code=204)
+        user = User.objects.create_user(username="not-in-the-source")
+        UserLDAPSourceConnection.objects.create(
+            user=user, source=self.source, identifier="not-in-the-source"
+        )
+        SCIMProviderUser.objects.create(provider=provider, user=user, scim_id=scim_id)
+        self.source.object_uniqueness_field = "uid"
+        self.source.group_object_filter = "(objectClass=groupOfNames)"
+        self.source.delete_not_found_objects = True
+        self.source.sync_outgoing_trigger_mode = SyncOutgoingTriggerMode.DEFERRED_END
+        self.source.save()
+
+        connection = MagicMock(return_value=mock_slapd_connection(LDAP_PASSWORD))
+        with (
+            patch("authentik.sources.ldap.models.LDAPSource.connection", connection),
+            # Only check the deletion, not the full provider sync at the end
+            patch.object(SCIMProvider, "sync_dispatch"),
+        ):
+            ldap_sync.send(self.source.pk)
+        self.assertFalse(User.objects.filter(username="not-in-the-source").exists())
+        delete_reqs = [r for r in mock.request_history if r.method == "DELETE"]
+        self.assertEqual(len(delete_reqs), 1)
+        self.assertEqual(delete_reqs[0].url, f"https://localhost/Users/{scim_id}")
 
     def test_user_deletion_still_in_source(self):
         """Test that user is not deleted if it's still in the source"""
